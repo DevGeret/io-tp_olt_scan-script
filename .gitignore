@@ -1,0 +1,33 @@
+# Credenciales
+.env
+.env.*
+
+# Entornos virtuales
+env/
+venv/
+.venv/
+
+# Archivos temporales de Python
+__pycache__/
+*.pyc
+*.pyo
+
+# Logs y logs rotados
+*.log
+*.log.*
+olt*.log*
+
+# Reportes generados
+TP_OLT_*.xlsx
+TP_OLT_*.csv
+
+# Archivos temporales de Excel
+~$*.xlsx
+
+# Configuración local
+.vscode/
+.idea/
+
+# Archivos de Windows
+Thumbs.db
+desktop.ini

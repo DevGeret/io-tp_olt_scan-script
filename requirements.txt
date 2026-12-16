@@ -1,0 +1,6 @@
+requests
+PyMySQL
+python-dotenv
+openpyxl
+xlrd
+loguru

@@ -1,0 +1,638 @@
+import argparse
+import os
+import re
+import threading
+import time
+import requests
+import pymysql
+import xlrd
+
+from io import BytesIO
+from pathlib import Path
+from datetime import datetime, timedelta
+from dotenv import load_dotenv
+from openpyxl import load_workbook, Workbook
+from openpyxl.styles import Font, PatternFill, Alignment
+from openpyxl.utils import get_column_letter
+from loguru import logger
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from collections import defaultdict
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(
+        description="Busca TPs OLT en una ventana de planificacion."
+    )
+    parser.add_argument(
+        "--dias", type=int, default=0,
+        help="Desplazamiento en dias de la ventana respecto de hoy (predeterminado: 0)."
+    )
+    argumentos = parser.parse_args()
+
+load_dotenv()
+
+PSG_URL = "http://portalpsg.gred.entelpcs.cl"
+DOC_URL = "http://172.29.159.32/wo"
+PSG_USER = os.environ["PSG_USER"]
+PSG_PASSWORD = os.environ["PSG_PASSWORD"]
+
+equipos = {
+    linea.strip().upper()
+    for linea in Path("equipos_olt.txt").read_text(
+        encoding="utf-8-sig"
+    ).splitlines()
+    if linea.strip()
+}
+
+alternativas = "|".join(map(re.escape, sorted(equipos)))
+patron_mysql = f"[[:<:]]({alternativas})[[:>:]]"
+patron_python = re.compile(
+    rf"(?<![A-Z0-9_])({alternativas})(?![A-Z0-9_])",
+    re.IGNORECASE
+)
+
+QUERY_DIRECTA = """
+SELECT DISTINCT
+    p.ID,
+    p.TITULO,
+    p.DESCRIPCION,
+    p.FECHA_INICIO,
+    p.HORA_INICIO,
+    p.RPN,
+    i.DESCRIPCION AS Descripcion_Impacto,
+    p.ESTADOS_ID,
+    ep.NOMBRE AS ESTADO,
+    td.TP_SOLIC,
+    td.TP_AREA,
+    td.ID_REGION,
+    td.TP_TIPO,
+    td.TP_CLASIF,
+    td.TP_SUBELEMENTOS,
+    p.FECHA_INICIO AS PLANIFICADO
+FROM PLANNED p
+INNER JOIN IMPACTO i ON p.IMPACTO_ID = i.ID
+INNER JOIN ESTADOS_PLANNED ep ON p.ESTADOS_ID = ep.ID
+INNER JOIN TP_DATA td ON p.ID = td.PLANNED_ID
+WHERE (
+    (p.FECHA_INICIO = %s
+        AND p.HORA_INICIO >= '20:00:00')
+    OR
+    (p.FECHA_INICIO = %s
+        AND p.HORA_INICIO < '20:00:00')
+)
+AND p.IMPACTO_ID <> 1
+AND (
+    COALESCE(p.TITULO, '') REGEXP %s
+    OR COALESCE(p.DESCRIPCION, '') REGEXP %s
+)
+ORDER BY p.FECHA_INICIO, p.HORA_INICIO, p.ID
+"""
+
+QUERY = """
+SELECT DISTINCT
+    p.ID,
+    p.TITULO,
+    p.DESCRIPCION,
+    p.FECHA_INICIO,
+    p.HORA_INICIO,
+    p.RPN,
+    i.DESCRIPCION AS Descripcion_Impacto,
+    p.ESTADOS_ID,
+    ep.NOMBRE AS ESTADO,
+    td.TP_SOLIC,
+    td.TP_AREA,
+    td.ID_REGION,
+    td.TP_TIPO,
+    td.TP_CLASIF,
+    td.TP_SUBELEMENTOS,
+    p.FECHA_INICIO AS PLANIFICADO,
+    dp.ID AS ID_DOCUMENTO,
+    dp.FILE_NAME,
+    dp.STORE,
+    dp.TP_TIPO AS TIPO_DOCUMENTO
+FROM PLANNED p
+INNER JOIN IMPACTO i ON p.IMPACTO_ID = i.ID
+INNER JOIN ESTADOS_PLANNED ep ON p.ESTADOS_ID = ep.ID
+INNER JOIN TP_DATA td ON p.ID = td.PLANNED_ID
+INNER JOIN DOC_PLANNED dp ON p.ID = dp.PLANNED_ID
+WHERE (
+    (p.FECHA_INICIO = %s
+        AND p.HORA_INICIO >= '20:00:00')
+    OR
+    (p.FECHA_INICIO = %s
+        AND p.HORA_INICIO < '20:00:00')
+)
+AND p.IMPACTO_ID <> 1
+AND dp.BORRADO IS NULL
+AND LOWER(SUBSTRING_INDEX(dp.STORE, '.', -1))
+    IN ('txt', 'xls', 'xlsx', 'xlsm')
+AND NOT (
+    COALESCE(p.TITULO, '') REGEXP %s
+    OR COALESCE(p.DESCRIPCION, '') REGEXP %s
+)
+ORDER BY p.FECHA_INICIO, p.HORA_INICIO, p.ID
+"""
+
+
+def ejecutar_query(query, fecha_inicio, fecha_fin):
+    conexion = pymysql.connect(
+        host=os.environ["DB_HOST"],
+        port=int(os.getenv("DB_PORT", 3306)),
+        user=os.environ["DB_USER"],
+        password=os.environ["DB_PASSWORD"],
+        database=os.environ["DB_NAME"],
+        cursorclass=pymysql.cursors.DictCursor,
+        charset="utf8mb4"
+    )
+
+    try:
+        with conexion.cursor() as cursor:
+            cursor.execute(
+                query,
+                (fecha_inicio, fecha_fin, patron_mysql, patron_mysql)
+            )
+            return cursor.fetchall()
+    finally:
+        conexion.close()
+
+
+COLUMNAS = [
+    "ID",
+    "TITULO",
+    "DESCRIPCION",
+    "FECHA_INICIO",
+    "HORA_INICIO",
+    "RPN",
+    "Descripcion_Impacto",
+    "ESTADOS_ID",
+    "ESTADO",
+    "TP_SOLIC",
+    "TP_AREA",
+    "ID_REGION",
+    "TP_TIPO",
+    "TP_CLASIF",
+    "TP_SUBELEMENTOS",
+    "PLANIFICADO",
+    "DETECTADO_POR_DOCUMENTO"
+]
+
+
+def generar_excel(resultados, archivo):
+    libro = Workbook()
+    hoja = libro.active
+    hoja.title = "TP OLT"
+
+    hoja.append(COLUMNAS)
+
+    registros = sorted(
+        resultados,
+        key=lambda r: (
+            r["FECHA_INICIO"],
+            r["HORA_INICIO"],
+            r["ID"]
+        )
+    )
+
+    for registro in registros:
+        hoja.append([
+            registro.get(columna)
+            for columna in COLUMNAS
+        ])
+
+        # Evitar interpretar textos de PSG como formulas.
+        for celda in hoja[hoja.max_row]:
+            if isinstance(celda.value, str):
+                celda.data_type = "s"
+
+    for celda in hoja[1]:
+        celda.font = Font(
+            bold=True,
+            color="FFFFFF"
+        )
+        celda.fill = PatternFill(
+            fill_type="solid",
+            fgColor="003366"
+        )
+        celda.alignment = Alignment(
+            horizontal="center",
+            vertical="center"
+        )
+
+    hoja.freeze_panes = "A2"
+    hoja.auto_filter.ref = hoja.dimensions
+
+    for indice, columna in enumerate(COLUMNAS, 1):
+        ancho = max(
+            len(columna),
+            max(
+                (
+                    len(str(registro.get(columna) or ""))
+                    for registro in registros
+                ),
+                default=0
+            )
+        )
+
+        hoja.column_dimensions[
+            get_column_letter(indice)
+        ].width = min(ancho + 3, 60)
+
+    for fila in range(2, hoja.max_row + 1):
+        hoja.cell(fila, 4).number_format = "dd/mm/yyyy"
+        hoja.cell(fila, 5).number_format = "hh:mm:ss"
+        hoja.cell(fila, 16).number_format = "dd/mm/yyyy"
+
+        celda = hoja.cell(fila, 17)
+
+        if celda.value == "SI":
+            celda.fill = PatternFill(
+                fill_type="solid",
+                fgColor="C6EFCE"
+            )
+            celda.font = Font(
+                bold=True,
+                color="006100"
+            )
+
+    libro.save(archivo)
+    libro.close()
+
+    logger.success(f"Excel generado: {archivo}")
+
+def login_psg(session):
+    response = session.post(
+        f"{PSG_URL}/login.php",
+        data={
+            "llave": "",
+            "md5": "",
+            "usuario": PSG_USER,
+            "password": PSG_PASSWORD
+        },
+        timeout=60
+    )
+    response.raise_for_status()
+
+    if "Supervision" not in session.cookies:
+        raise RuntimeError("Error de autenticacion PSG")
+
+    logger.success("Login PSG correcto")
+
+
+semaforo_recuperacion = threading.Semaphore(2)
+cerrojo_estadisticas = threading.Lock()
+estadisticas = defaultdict(int)
+
+
+def contar(clave):
+    with cerrojo_estadisticas:
+        estadisticas[clave] += 1
+
+
+def descargar_documento(session, tp, nombre):
+    url = f"{DOC_URL}/{nombre}"
+    for intento in range(2):
+        response = session.get(url, timeout=30)
+        if response.status_code != 503 or intento == 1:
+            break
+        logger.warning(f"TP {tp} | {nombre} | HTTP 503; reintentando en 3 segundos")
+        time.sleep(3)
+
+    if response.status_code == 404:
+        return None
+    response.raise_for_status()
+    if not response.content:
+        raise RuntimeError("Documento vacio")
+    if "text/html" in response.headers.get("Content-Type", "").lower():
+        raise RuntimeError("Se recibio HTML en lugar del documento")
+    return response.content
+
+
+def recuperar_documento(session, tp, nombre):
+    timeout = False
+    with semaforo_recuperacion:
+        # Comprobar despues de esperar: otro trabajador pudo recuperarlo.
+        contenido = descargar_documento(session, tp, nombre)
+        if contenido is not None:
+            return contenido, False
+
+        logger.info(f"TP {tp} | Recuperando {nombre}")
+        try:
+            inicio = time.monotonic()
+            try:
+                recuperacion = session.post(
+                    f"{PSG_URL}/tp/get_doc/processData2.php",
+                    data={"doc": nombre, "usr": PSG_USER, "TP": str(tp)},
+                    timeout=300
+                )
+            finally:
+                logger.info(
+                    f"TP {tp} | {nombre} | Duracion POST: "
+                    f"{time.monotonic() - inicio:.2f} s"
+                )
+        except requests.Timeout:
+            timeout = True
+            logger.warning(f"TP {tp} | {nombre} | Timeout de recuperacion; comprobando descarga")
+
+    if not timeout:
+        recuperacion.raise_for_status()
+        if "Archivo recuperado exitosamente" not in recuperacion.text:
+            raise RuntimeError("Error recuperando documento")
+
+    contenido = descargar_documento(session, tp, nombre)
+    if contenido is None:
+        raise RuntimeError(
+            "Documento no disponible tras " +
+            ("timeout de recuperacion" if timeout else "recuperacion")
+        )
+    return contenido, True
+
+
+def leer_documento(nombre, contenido):
+    extension = Path(nombre).suffix.lower()
+
+    if extension == ".txt":
+        if contenido.startswith((b"\xff\xfe", b"\xfe\xff")):
+            return contenido.decode("utf-16")
+
+        try:
+            return contenido.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            return contenido.decode("latin-1")
+
+    if extension in (".xlsx", ".xlsm") or (
+        extension == ".xls" and contenido.startswith(b"PK\x03\x04")
+    ):
+        libro = load_workbook(
+            BytesIO(contenido),
+            read_only=True,
+            data_only=True
+        )
+        try:
+            return "\n".join(
+                str(celda)
+                for hoja in libro.worksheets
+                for fila in hoja.iter_rows(values_only=True)
+                for celda in fila
+                if celda is not None
+            )
+        finally:
+            libro.close()
+
+    if extension == ".xls":
+        libro = xlrd.open_workbook(file_contents=contenido)
+        try:
+            return "\n".join(
+                str(celda)
+                for hoja in libro.sheets()
+                for fila in range(hoja.nrows)
+                for celda in hoja.row_values(fila)
+            )
+        finally:
+            libro.release_resources()
+
+    raise ValueError(f"Formato no soportado: {extension}")
+
+
+
+def procesar_tp(tp, documentos, cookies):
+    pendientes = []
+    incompleto = False
+
+    def revisar(registro, contenido):
+        nombre = registro["STORE"]
+        try:
+            texto = leer_documento(nombre, contenido)
+        except Exception as error:
+            contar("no_leidos")
+            logger.error(f"TP {tp} | {nombre} | Error de lectura: {error}")
+            return None, False
+
+        coincidencias = {match.upper() for match in patron_python.findall(texto)}
+        if coincidencias:
+            logger.success(f"TP {tp} | OLT: {sorted(coincidencias)}")
+            return {
+                clave: valor for clave, valor in registro.items()
+                if clave not in ("ID_DOCUMENTO", "FILE_NAME", "STORE", "TIPO_DOCUMENTO")
+            }, True
+        return None, True
+
+    with requests.Session() as session:
+        session.cookies.update(cookies)
+        for registro in documentos:
+            nombre = registro["STORE"]
+            try:
+                contenido = descargar_documento(session, tp, nombre)
+                if contenido is None:
+                    pendientes.append(registro)
+                    contar("requieren_recuperacion")
+                    logger.info(f"TP {tp} | {nombre} | Requiere recuperacion")
+                    continue
+                contar("descargados_directamente")
+                logger.info(f"TP {tp} | {nombre} | Descargado directamente")
+                resultado, leido = revisar(registro, contenido)
+                incompleto |= not leido
+                if resultado:
+                    return resultado, False
+            except Exception as error:
+                incompleto = True
+                logger.error(f"TP {tp} | {nombre} | Error de descarga: {error}")
+
+        for registro in pendientes:
+            nombre = registro["STORE"]
+            try:
+                contenido, recuperado = recuperar_documento(session, tp, nombre)
+                if recuperado:
+                    contar("recuperaciones_exitosas")
+                    logger.info(f"TP {tp} | {nombre} | Recuperacion exitosa")
+                else:
+                    contar("descargados_directamente")
+                    logger.info(f"TP {tp} | {nombre} | Disponible en comprobacion previa")
+                resultado, leido = revisar(registro, contenido)
+                incompleto |= not leido
+                if resultado:
+                    return resultado, False
+            except Exception as error:
+                contar("recuperaciones_fallidas")
+                incompleto = True
+                logger.error(f"TP {tp} | {nombre} | Error de recuperacion: {error}")
+
+    return None, incompleto
+
+
+def main(dias=0):
+    inicio_total = time.monotonic()
+    fecha_ejecucion = datetime.now()
+    fecha_inicio = fecha_ejecucion.date() + timedelta(days=dias)
+    fecha_fin = fecha_inicio + timedelta(days=1)
+    logger.info(
+        f"Ventana de planificacion: {fecha_inicio} 20:00:00 "
+        f"hasta {fecha_fin} 20:00:00 (limite exclusivo)"
+    )
+    with cerrojo_estadisticas:
+        estadisticas.clear()
+    if not equipos:
+        raise ValueError("equipos_olt.txt esta vacio")
+
+    logger.info(f"Equipos OLT cargados: {len(equipos)}")
+
+    fecha = fecha_ejecucion.strftime("%Y%m%d_%H%M%S")
+
+    archivo = Path(__file__).resolve().parent / (
+        f"TP_OLT_{fecha_inicio:%Y%m%d}_{fecha}.xlsx"
+    )
+
+    resultados = {}
+
+    # ==========================================
+    # ETAPA 1: BUSQUEDA POR TITULO Y DESCRIPCION
+    # ==========================================
+
+    logger.info("Buscando TP por titulo y descripcion")
+
+    directos = ejecutar_query(QUERY_DIRECTA, fecha_inicio, fecha_fin)
+
+    for registro in directos:
+        registro["DETECTADO_POR_DOCUMENTO"] = "NO"
+
+        resultados.setdefault(
+            registro["ID"],
+            registro
+        )
+
+    cantidad_directos = len(resultados)
+
+    logger.success(
+        f"TP detectados por titulo o descripcion: "
+        f"{cantidad_directos}"
+    )
+
+    # Generar Excel inicial antes de consultar PSG
+    generar_excel(resultados.values(), archivo)
+
+    # ==========================================
+    # ETAPA 2: BUSQUEDA POR DOCUMENTOS
+    # ==========================================
+
+    logger.info("Buscando documentos de TP adicionales")
+
+    documentos = ejecutar_query(QUERY, fecha_inicio, fecha_fin)
+
+    logger.info(
+        f"Documentos encontrados: {len(documentos)}"
+    )
+
+    grupos = defaultdict(list)
+    vistos = set()
+
+    for registro in documentos:
+
+        # No revisar TP ya detectados
+        if registro["ID"] in resultados:
+            continue
+
+        clave = (
+            registro["ID"],
+            registro["STORE"]
+        )
+
+        if clave not in vistos:
+            vistos.add(clave)
+            grupos[registro["ID"]].append(registro)
+
+    logger.info(f"Documentos unicos: {len(vistos)}")
+    logger.info(f"TP pendientes de revisar: {len(grupos)}")
+
+    cantidad_documentos = 0
+    sin_coincidencias = 0
+    revisiones_incompletas = 0
+
+    if grupos:
+
+        # Priorizar TXT dentro de cada TP
+        for docs in grupos.values():
+            docs.sort(
+                key=lambda r: (
+                    Path(r["STORE"]).suffix.lower() != ".txt"
+                )
+            )
+
+        with requests.Session() as session:
+            login_psg(session)
+            cookies = session.cookies.copy()
+
+            with ThreadPoolExecutor(max_workers=5) as executor:
+
+                tareas = {
+                    executor.submit(
+                        procesar_tp,
+                        tp,
+                        docs,
+                        cookies
+                    ): tp
+                    for tp, docs in grupos.items()
+                }
+
+                for indice, tarea in enumerate(
+                    as_completed(tareas), 1
+                ):
+                    tp = tareas[tarea]
+
+                    try:
+                        resultado, incompleto = tarea.result()
+                        if not resultado:
+                            if incompleto:
+                                revisiones_incompletas += 1
+                            else:
+                                sin_coincidencias += 1
+
+                        if resultado and tp not in resultados:
+
+                            resultado[
+                                "DETECTADO_POR_DOCUMENTO"
+                            ] = "SI"
+
+                            resultados[tp] = resultado
+                            cantidad_documentos += 1
+
+                    except Exception as error:
+                        revisiones_incompletas += 1
+                        logger.error(f"TP {tp} | Error inesperado: {error}")
+
+                    logger.info(
+                        f"Progreso: {indice}/{len(grupos)} "
+                        f"TP revisados"
+                    )
+
+    # ==========================================
+    # ETAPA 3: GENERAR REPORTE CONSOLIDADO
+    # ==========================================
+
+    generar_excel(resultados.values(), archivo)
+
+    logger.success("=" * 50)
+    logger.success("RESUMEN FINAL")
+    logger.success(
+        f"TP detectados por titulo/descripcion: "
+        f"{cantidad_directos}"
+    )
+    logger.success(
+        f"TP detectados por documentos: "
+        f"{cantidad_documentos}"
+    )
+    logger.success(
+        f"Total TP encontrados: {len(resultados)}"
+    )
+    logger.info(f"Documentos descargados directamente: {estadisticas['descargados_directamente']}")
+    logger.info(f"Documentos que requieren recuperacion: {estadisticas['requieren_recuperacion']}")
+    logger.info(f"Recuperaciones exitosas: {estadisticas['recuperaciones_exitosas']}")
+    logger.info(f"Recuperaciones fallidas: {estadisticas['recuperaciones_fallidas']}")
+    logger.info(f"Documentos que no pudieron leerse: {estadisticas['no_leidos']}")
+    logger.info(f"TP revisados completamente sin coincidencias: {sin_coincidencias}")
+    logger.info(f"TP sin coincidencias con revision incompleta: {revisiones_incompletas}")
+    logger.info(f"Tiempo total de ejecucion: {time.monotonic() - inicio_total:.2f} s")
+    logger.success(f"Reporte: {archivo}")
+    logger.success("=" * 50)
+
+
+if __name__ == "__main__":
+    logger.add("olt.log", rotation="10 MB", retention="30 days")
+    main(argumentos.dias)
