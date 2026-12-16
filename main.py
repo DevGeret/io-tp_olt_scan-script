@@ -2,6 +2,7 @@ import argparse
 import os
 import re
 import threading
+import tempfile
 import time
 import requests
 import pymysql
@@ -15,8 +16,13 @@ from openpyxl import load_workbook, Workbook
 from openpyxl.styles import Font, PatternFill, Alignment
 from openpyxl.utils import get_column_letter
 from loguru import logger
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
 from collections import defaultdict
+
+WORKERS_DESCARGA = 5
+WORKERS_RECUPERACION = 5
+TIMEOUT_DESCARGA = 30
+TIMEOUT_RECUPERACION = 120
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(
@@ -253,10 +259,31 @@ def generar_excel(resultados, archivo):
                 color="006100"
             )
 
-    libro.save(archivo)
-    libro.close()
-
-    logger.success(f"Excel generado: {archivo}")
+    temporal = None
+    guardado = False
+    try:
+        with tempfile.NamedTemporaryFile(
+            suffix=".xlsx", prefix=f".{archivo.stem}_", dir=archivo.parent,
+            delete=False
+        ) as fichero:
+            temporal = Path(fichero.name)
+        libro.save(temporal)
+        guardado = True
+        os.replace(temporal, archivo)
+        logger.success(f"Excel generado: {archivo}")
+        return True
+    except OSError as error:
+        logger.error(f"No se pudo actualizar el Excel {archivo}: {error}")
+        if guardado:
+            logger.warning(f"Resultados conservados en Excel temporal: {temporal}")
+        return False
+    finally:
+        libro.close()
+        if temporal is not None and not guardado:
+            try:
+                temporal.unlink(missing_ok=True)
+            except OSError as error:
+                logger.warning(f"No se pudo eliminar el Excel temporal {temporal}: {error}")
 
 def login_psg(session):
     response = session.post(
@@ -277,7 +304,6 @@ def login_psg(session):
     logger.success("Login PSG correcto")
 
 
-semaforo_recuperacion = threading.Semaphore(2)
 cerrojo_estadisticas = threading.Lock()
 estadisticas = defaultdict(int)
 
@@ -290,7 +316,7 @@ def contar(clave):
 def descargar_documento(session, tp, nombre):
     url = f"{DOC_URL}/{nombre}"
     for intento in range(2):
-        response = session.get(url, timeout=30)
+        response = session.get(url, timeout=TIMEOUT_DESCARGA)
         if response.status_code != 503 or intento == 1:
             break
         logger.warning(f"TP {tp} | {nombre} | HTTP 503; reintentando en 3 segundos")
@@ -307,30 +333,28 @@ def descargar_documento(session, tp, nombre):
 
 
 def recuperar_documento(session, tp, nombre):
-    timeout = False
-    with semaforo_recuperacion:
-        # Comprobar despues de esperar: otro trabajador pudo recuperarlo.
-        contenido = descargar_documento(session, tp, nombre)
-        if contenido is not None:
-            return contenido, False
+    contenido = descargar_documento(session, tp, nombre)
+    if contenido is not None:
+        return contenido, False
 
-        logger.info(f"TP {tp} | Recuperando {nombre}")
+    logger.info(f"TP {tp} | Recuperando {nombre}")
+    timeout = False
+    try:
+        inicio = time.monotonic()
         try:
-            inicio = time.monotonic()
-            try:
-                recuperacion = session.post(
-                    f"{PSG_URL}/tp/get_doc/processData2.php",
-                    data={"doc": nombre, "usr": PSG_USER, "TP": str(tp)},
-                    timeout=300
-                )
-            finally:
-                logger.info(
-                    f"TP {tp} | {nombre} | Duracion POST: "
-                    f"{time.monotonic() - inicio:.2f} s"
-                )
-        except requests.Timeout:
-            timeout = True
-            logger.warning(f"TP {tp} | {nombre} | Timeout de recuperacion; comprobando descarga")
+            recuperacion = session.post(
+                f"{PSG_URL}/tp/get_doc/processData2.php",
+                data={"doc": nombre, "usr": PSG_USER, "TP": str(tp)},
+                timeout=TIMEOUT_RECUPERACION
+            )
+        finally:
+            logger.info(
+                f"TP {tp} | {nombre} | Duracion POST: "
+                f"{time.monotonic() - inicio:.2f} s"
+            )
+    except requests.Timeout:
+        timeout = True
+        logger.warning(f"TP {tp} | {nombre} | Timeout de recuperacion; comprobando descarga")
 
     if not timeout:
         recuperacion.raise_for_status()
@@ -393,28 +417,28 @@ def leer_documento(nombre, contenido):
 
 
 
+def revisar_documento(tp, registro, contenido):
+    nombre = registro["STORE"]
+    try:
+        texto = leer_documento(nombre, contenido)
+    except Exception as error:
+        contar("no_leidos")
+        logger.error(f"TP {tp} | {nombre} | Error de lectura: {error}")
+        return None, False
+
+    coincidencias = {match.upper() for match in patron_python.findall(texto)}
+    if coincidencias:
+        logger.success(f"TP {tp} | OLT: {sorted(coincidencias)}")
+        return {
+            clave: valor for clave, valor in registro.items()
+            if clave not in ("ID_DOCUMENTO", "FILE_NAME", "STORE", "TIPO_DOCUMENTO")
+        }, True
+    return None, True
+
+
 def procesar_tp(tp, documentos, cookies):
     pendientes = []
     incompleto = False
-
-    def revisar(registro, contenido):
-        nombre = registro["STORE"]
-        try:
-            texto = leer_documento(nombre, contenido)
-        except Exception as error:
-            contar("no_leidos")
-            logger.error(f"TP {tp} | {nombre} | Error de lectura: {error}")
-            return None, False
-
-        coincidencias = {match.upper() for match in patron_python.findall(texto)}
-        if coincidencias:
-            logger.success(f"TP {tp} | OLT: {sorted(coincidencias)}")
-            return {
-                clave: valor for clave, valor in registro.items()
-                if clave not in ("ID_DOCUMENTO", "FILE_NAME", "STORE", "TIPO_DOCUMENTO")
-            }, True
-        return None, True
-
     with requests.Session() as session:
         session.cookies.update(cookies)
         for registro in documentos:
@@ -428,34 +452,38 @@ def procesar_tp(tp, documentos, cookies):
                     continue
                 contar("descargados_directamente")
                 logger.info(f"TP {tp} | {nombre} | Descargado directamente")
-                resultado, leido = revisar(registro, contenido)
+                resultado, leido = revisar_documento(tp, registro, contenido)
                 incompleto |= not leido
                 if resultado:
-                    return resultado, False
+                    return resultado, [], incompleto
             except Exception as error:
                 incompleto = True
                 logger.error(f"TP {tp} | {nombre} | Error de descarga: {error}")
+    return None, pendientes, incompleto
 
-        for registro in pendientes:
-            nombre = registro["STORE"]
-            try:
-                contenido, recuperado = recuperar_documento(session, tp, nombre)
-                if recuperado:
-                    contar("recuperaciones_exitosas")
-                    logger.info(f"TP {tp} | {nombre} | Recuperacion exitosa")
-                else:
-                    contar("descargados_directamente")
-                    logger.info(f"TP {tp} | {nombre} | Disponible en comprobacion previa")
-                resultado, leido = revisar(registro, contenido)
-                incompleto |= not leido
-                if resultado:
-                    return resultado, False
-            except Exception as error:
-                contar("recuperaciones_fallidas")
-                incompleto = True
-                logger.error(f"TP {tp} | {nombre} | Error de recuperacion: {error}")
 
-    return None, incompleto
+def procesar_recuperacion(tp, registro, cookies, encontrado):
+    if encontrado.is_set():
+        return None, False
+    nombre = registro["STORE"]
+    try:
+        with requests.Session() as session:
+            session.cookies.update(cookies)
+            contenido, recuperado = recuperar_documento(session, tp, nombre)
+        if recuperado:
+            contar("recuperaciones_exitosas")
+            logger.info(f"TP {tp} | {nombre} | Recuperacion exitosa")
+        else:
+            contar("descargados_directamente")
+            logger.info(f"TP {tp} | {nombre} | Disponible en comprobacion previa")
+        resultado, leido = revisar_documento(tp, registro, contenido)
+        if resultado:
+            encontrado.set()
+        return resultado, not leido
+    except Exception as error:
+        contar("recuperaciones_fallidas")
+        logger.error(f"TP {tp} | {nombre} | Error de recuperacion: {error}")
+        return None, True
 
 
 def main(dias=0):
@@ -545,68 +573,89 @@ def main(dias=0):
     sin_coincidencias = 0
     revisiones_incompletas = 0
 
+    logger.info(
+        f"Workers de descarga: {WORKERS_DESCARGA}; "
+        f"workers de recuperacion: {WORKERS_RECUPERACION}; "
+        f"timeout de recuperacion: {TIMEOUT_RECUPERACION} s"
+    )
     if grupos:
-
-        # Priorizar TXT dentro de cada TP
         for docs in grupos.values():
-            docs.sort(
-                key=lambda r: (
-                    Path(r["STORE"]).suffix.lower() != ".txt"
-                )
-            )
+            docs.sort(key=lambda r: Path(r["STORE"]).suffix.lower() != ".txt")
 
         with requests.Session() as session:
             login_psg(session)
             cookies = session.cookies.copy()
 
-            with ThreadPoolExecutor(max_workers=5) as executor:
-
-                tareas = {
-                    executor.submit(
-                        procesar_tp,
-                        tp,
-                        docs,
-                        cookies
-                    ): tp
-                    for tp, docs in grupos.items()
-                }
-
-                for indice, tarea in enumerate(
-                    as_completed(tareas), 1
-                ):
-                    tp = tareas[tarea]
-
+        # Solo el hilo principal modifica los resultados y el estado de cada TP.
+        estados = {
+            tp: {"pendientes": 0, "incompleto": False, "encontrado": threading.Event()}
+            for tp in grupos
+        }
+        progreso_directo = 0
+        progreso_final = 0
+        with ThreadPoolExecutor(max_workers=WORKERS_DESCARGA) as descargas, \
+             ThreadPoolExecutor(max_workers=WORKERS_RECUPERACION) as recuperaciones:
+            tareas = {
+                descargas.submit(procesar_tp, tp, docs, cookies): ("directa", tp)
+                for tp, docs in grupos.items()
+            }
+            while tareas:
+                terminadas, _ = wait(tareas, return_when=FIRST_COMPLETED)
+                for tarea in terminadas:
+                    etapa, tp = tareas.pop(tarea)
+                    estado = estados[tp]
+                    resultado = None
                     try:
-                        resultado, incompleto = tarea.result()
-                        if not resultado:
-                            if incompleto:
+                        if etapa == "directa":
+                            resultado, pendientes, incompleto = tarea.result()
+                            progreso_directo += 1
+                            estado["incompleto"] |= incompleto
+                            if resultado:
+                                estado["encontrado"].set()
+                            else:
+                                estado["pendientes"] = len(pendientes)
+                                for registro in pendientes:
+                                    futuro = recuperaciones.submit(
+                                        procesar_recuperacion, tp, registro, cookies,
+                                        estado["encontrado"]
+                                    )
+                                    tareas[futuro] = ("recuperacion", tp)
+                            logger.info(
+                                f"Progreso directo: {progreso_directo}/{len(grupos)} TP; "
+                                f"TP {tp}: {estado['pendientes']} documentos pendientes de recuperacion"
+                            )
+                        else:
+                            resultado, incompleto = tarea.result()
+                            estado["incompleto"] |= incompleto
+                    except Exception as error:
+                        estado["incompleto"] = True
+                        if etapa == "directa":
+                            progreso_directo += 1
+                        logger.error(f"TP {tp} | Error inesperado en {etapa}: {error}")
+                    if etapa == "recuperacion":
+                        estado["pendientes"] -= 1
+
+                    if resultado and tp not in resultados:
+                        resultado["DETECTADO_POR_DOCUMENTO"] = "SI"
+                        resultados[tp] = resultado
+                        cantidad_documentos += 1
+                        generar_excel(resultados.values(), archivo)
+
+                    # Cada TP finaliza una vez, al concluir su ultima tarea.
+                    if estado["pendientes"] == 0:
+                        progreso_final += 1
+                        if tp not in resultados:
+                            if estado["incompleto"]:
                                 revisiones_incompletas += 1
                             else:
                                 sin_coincidencias += 1
-
-                        if resultado and tp not in resultados:
-
-                            resultado[
-                                "DETECTADO_POR_DOCUMENTO"
-                            ] = "SI"
-
-                            resultados[tp] = resultado
-                            cantidad_documentos += 1
-
-                    except Exception as error:
-                        revisiones_incompletas += 1
-                        logger.error(f"TP {tp} | Error inesperado: {error}")
-
-                    logger.info(
-                        f"Progreso: {indice}/{len(grupos)} "
-                        f"TP revisados"
-                    )
+                        logger.info(f"Progreso final: {progreso_final}/{len(grupos)} TP")
 
     # ==========================================
     # ETAPA 3: GENERAR REPORTE CONSOLIDADO
     # ==========================================
 
-    generar_excel(resultados.values(), archivo)
+    reporte_actualizado = generar_excel(resultados.values(), archivo)
 
     logger.success("=" * 50)
     logger.success("RESUMEN FINAL")
@@ -629,7 +678,10 @@ def main(dias=0):
     logger.info(f"TP revisados completamente sin coincidencias: {sin_coincidencias}")
     logger.info(f"TP sin coincidencias con revision incompleta: {revisiones_incompletas}")
     logger.info(f"Tiempo total de ejecucion: {time.monotonic() - inicio_total:.2f} s")
-    logger.success(f"Reporte: {archivo}")
+    if reporte_actualizado:
+        logger.success(f"Reporte: {archivo}")
+    else:
+        logger.error(f"No se pudo actualizar el reporte definitivo: {archivo}")
     logger.success("=" * 50)
 
 
