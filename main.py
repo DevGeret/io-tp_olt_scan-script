@@ -1,4 +1,5 @@
 import argparse
+import base64
 import os
 import re
 import threading
@@ -11,7 +12,7 @@ import xlrd
 from io import BytesIO
 from pathlib import Path
 from datetime import datetime, timedelta
-from dotenv import load_dotenv
+from dotenv import load_dotenv, dotenv_values
 from openpyxl import load_workbook, Workbook
 from openpyxl.styles import Font, PatternFill, Alignment
 from openpyxl.utils import get_column_letter
@@ -23,6 +24,7 @@ WORKERS_DESCARGA = 5
 WORKERS_RECUPERACION = 5
 TIMEOUT_DESCARGA = 30
 TIMEOUT_RECUPERACION = 120
+DESTINATARIOS = ("gacevedo@geret.cl", "cpacheco@geret.cl")
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(
@@ -491,7 +493,58 @@ def procesar_recuperacion(tp, registro, cookies, encontrado):
         return None, True
 
 
-def main(dias=0):
+def enviar_reporte(archivo):
+    # Usa la configuracion compartida si existe; las variables del entorno prevalecen.
+    ruta_graph = Path(os.getenv(
+        "GRAPH_ENV_FILE", str(Path.home() / "crearTP2" / ".env")
+    ))
+    configuracion = dotenv_values(ruta_graph) if ruta_graph.is_file() else {}
+    nombres = ("GRAPH_TENANT_ID", "GRAPH_CLIENT_ID", "GRAPH_CLIENT_SECRET",
+               "GRAPH_USERNAME", "GRAPH_PASSWORD")
+    valores = {nombre: os.getenv(nombre) or configuracion.get(nombre) for nombre in nombres}
+    faltantes = [nombre for nombre, valor in valores.items() if not valor]
+    if faltantes:
+        raise RuntimeError("Falta configuracion Graph: " + ", ".join(faltantes))
+    if valores["GRAPH_USERNAME"].casefold() != "gacevedo@geret.cl":
+        raise RuntimeError("La cuenta Graph configurada no es el remitente esperado")
+
+    try:
+        respuesta = requests.post(
+            f"https://login.microsoftonline.com/{valores['GRAPH_TENANT_ID']}/oauth2/token",
+            data={
+                "grant_type": "password", "client_id": valores["GRAPH_CLIENT_ID"],
+                "client_secret": valores["GRAPH_CLIENT_SECRET"],
+                "resource": "https://graph.microsoft.com", "scope": "https://graph.microsoft.com",
+                "username": valores["GRAPH_USERNAME"], "password": valores["GRAPH_PASSWORD"],
+            }, timeout=30
+        )
+        respuesta.raise_for_status()
+        token = respuesta.json().get("access_token")
+        if not token:
+            raise RuntimeError("Graph no devolvio un token de acceso")
+        respuesta = requests.post(
+            f"https://graph.microsoft.com/v1.0/users/{valores['GRAPH_USERNAME']}/sendMail",
+            headers={"Authorization": f"Bearer {token}"},
+            json={"message": {
+                "subject": f"Reporte TP OLT - {archivo.stem}",
+                "body": {"contentType": "Text", "content": "Se adjunta el reporte TP OLT."},
+                "toRecipients": [{"emailAddress": {"address": correo}}
+                                 for correo in DESTINATARIOS],
+                "attachments": [{
+                    "@odata.type": "#microsoft.graph.fileAttachment", "name": archivo.name,
+                    "contentType": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    "contentBytes": base64.b64encode(archivo.read_bytes()).decode("ascii"),
+                }],
+            }, "saveToSentItems": True}, timeout=30
+        )
+        respuesta.raise_for_status()
+    except requests.RequestException as error:
+        # No registrar respuestas, cabeceras ni contenido de las solicitudes.
+        raise RuntimeError(f"Error de conexion o HTTP con Microsoft Graph ({type(error).__name__})") from None
+    logger.success(f"Microsoft Graph acepto el correo para {', '.join(DESTINATARIOS)}")
+
+
+def ejecutar_reporte(dias, directorio_temporal):
     inicio_total = time.monotonic()
     fecha_ejecucion = datetime.now()
     fecha_inicio = fecha_ejecucion.date() + timedelta(days=dias)
@@ -512,7 +565,7 @@ def main(dias=0):
 
     fecha = fecha_ejecucion.strftime("%Y%m%d_%H%M%S")
 
-    archivo = Path(__file__).resolve().parent / (
+    archivo = directorio_temporal / (
         f"TP_OLT_{fecha_inicio:%Y%m%d}_{fecha}.xlsx"
     )
 
@@ -689,8 +742,27 @@ def main(dias=0):
     if reporte_actualizado:
         logger.success(f"Reporte: {archivo}")
     else:
-        logger.error(f"No se pudo actualizar el reporte definitivo: {archivo}")
+        raise RuntimeError(f"No se pudo actualizar el reporte definitivo: {archivo}")
     logger.success("=" * 50)
+    return archivo, len(resultados)
+
+
+def main(dias=0):
+    directorio = Path(tempfile.mkdtemp(prefix="tp_olt_"))
+    try:
+        archivo, total_tps = ejecutar_reporte(dias, directorio)
+        if total_tps:
+            enviar_reporte(archivo)
+        else:
+            logger.info("No se encontraron TP; no se enviara correo")
+    except Exception:
+        logger.error(f"No se completo el envio; archivos conservados en: {directorio}")
+        raise
+    archivo.unlink()
+    try:
+        directorio.rmdir()
+    except OSError:
+        logger.warning(f"Se conservan archivos adicionales en: {directorio}")
 
 
 if __name__ == "__main__":
