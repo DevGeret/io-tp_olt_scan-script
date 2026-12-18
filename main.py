@@ -82,6 +82,8 @@ WHERE (
     (p.FECHA_INICIO = %s
         AND p.HORA_INICIO >= '20:00:00')
     OR
+    (p.FECHA_INICIO > %s AND p.FECHA_INICIO < %s)
+    OR
     (p.FECHA_INICIO = %s
         AND p.HORA_INICIO < '20:00:00')
 )
@@ -124,6 +126,8 @@ WHERE (
     (p.FECHA_INICIO = %s
         AND p.HORA_INICIO >= '20:00:00')
     OR
+    (p.FECHA_INICIO > %s AND p.FECHA_INICIO < %s)
+    OR
     (p.FECHA_INICIO = %s
         AND p.HORA_INICIO < '20:00:00')
 )
@@ -154,7 +158,8 @@ def ejecutar_query(query, fecha_inicio, fecha_fin):
         with conexion.cursor() as cursor:
             cursor.execute(
                 query,
-                (fecha_inicio, fecha_fin, patron_mysql, patron_mysql)
+                (fecha_inicio, fecha_inicio, fecha_fin, fecha_fin,
+                 patron_mysql, patron_mysql)
             )
             return cursor.fetchall()
     finally:
@@ -490,7 +495,10 @@ def main(dias=0):
     inicio_total = time.monotonic()
     fecha_ejecucion = datetime.now()
     fecha_inicio = fecha_ejecucion.date() + timedelta(days=dias)
-    fecha_fin = fecha_inicio + timedelta(days=1)
+    viernes = fecha_inicio.weekday() == 4
+    fecha_fin = fecha_inicio + timedelta(days=3 if viernes else 1)
+    if viernes:
+        logger.info("Ventana extendida de fin de semana (72 horas)")
     logger.info(
         f"Ventana de planificacion: {fecha_inicio} 20:00:00 "
         f"hasta {fecha_fin} 20:00:00 (limite exclusivo)"
